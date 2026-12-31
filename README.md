@@ -130,3 +130,11 @@ Expected output:
 - [docs/MEMPOOL.md](docs/MEMPOOL.md): Streaming mempool WebSocket protocol, filter syntax, `status_update` confirmation events, pre-confirmation lead-time verification, and `--rules` JSON format.
 - [docs/INDEXER.md](docs/INDEXER.md): Compact `mmap` inverted tx-hash index format, P2P building with `free-polygon index`, compaction, auditing, and live tail maintenance.
 - [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md): Assembly module layout, Linux syscall surface, epoll peer pool, EVM/precompile coverage, and memory bounds.
+
+## License
+
+Free Polygon is licensed under the **PolyForm Noncommercial License 1.0.0** with an additional grant for individual personal trading up to **$250,000 USD monthly notional volume**. See [LICENSE](LICENSE) for full terms.
+
+- **Free:** Personal, educational, research, and noncommercial use, plus solo individual trading on your own account at or below **$250,000 USD** notional volume per calendar month.
+- **Commercial license required:** Any company, trading firm, fund, protocol, or organization using this software in its infrastructure stack, backend, or product/service (regardless of volume), and any individual exceeding **$250,000 USD** monthly notional volume.
+- **Commercial licensing contact:** `boshjerns@gmail.com`
