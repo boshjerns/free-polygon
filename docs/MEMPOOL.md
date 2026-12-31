@@ -119,7 +119,7 @@ When a canonical block containing a tracked transaction is verified against peer
     "block_hash": "0x...",
     "tx_index": 14,
     "receipt_status": "0x1",
-    "gas_used": "0xcb40",
+    "gas_used": 52032,
     "log_count": 1,
     "detected_head_block": 71234567,
     "detected_at_ms": 1735600000123,
