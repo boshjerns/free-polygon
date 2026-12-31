@@ -62,7 +62,7 @@ Pass optional `"since": <seq_or_timestamp_ms>` on `pending_txs` to replay matchi
 ### Unsubscribe and Ping
 
 ```json
-{"action": "unsubscribe", "subscription_id": "sub_1"}
+{"action": "unsubscribe", "subscription_id": "mp_1"}
 ```
 
 Omitting `subscription_id` removes all streaming subscriptions on that socket.
@@ -73,7 +73,7 @@ Application-level heartbeat (RFC 6455 Ping/Pong frames are also handled automati
 {"action": "ping"}
 ```
 
-Server replies with `{"type":"pong","ts":1735600000000}`.
+Server replies with `{"type":"pong","ts_ms":1735600000000}`.
 
 ## Event Schemas
 
@@ -135,7 +135,33 @@ Confirmed transaction hashes stay in the dedup ring (131,072-entry flat hash tab
 
 ## Custom Rule Files (`--rules`)
 
-Pass `--rules path/to/rules.json` at startup to tag matched transactions with named `"rule"` and `"method_label"` fields. Example files ship in `examples/rules/`:
+Pass `--rules path/to/rules.json` at startup to tag matched transactions with named `"rule"` and `"method_label"` fields. Two rule formats are supported:
+
+### Selector-Map Form (used in `examples/rules/*.json`)
+
+Maps each 4-byte selector directly to its `"method_label"` and matches `addresses`:
+
+```json
+{
+  "rules": [
+    {
+      "name": "erc20_transfers",
+      "addresses": [
+        "0x3c499c542cef5e3811e1192ce70d8cc03d5c3359"
+      ],
+      "selectors": {
+        "0xa9059cbb": "transfer",
+        "0x23b872dd": "transferFrom",
+        "0x095ea7b3": "approve"
+      }
+    }
+  ]
+}
+```
+
+### Selector-Array Form
+
+Matches `"to"` addresses and a selector list with a single rule-level `"method_label"`:
 
 ```json
 {

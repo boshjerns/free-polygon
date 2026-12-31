@@ -84,14 +84,16 @@ Measured on Linux x86-64 against live Polygon PoS mainnet peers with GNU Binutil
 
 | Metric | Value |
 |---|---|
-| Static ELF binary (`build/free-polygon.stripped`) | `255,416` bytes (`249 KiB`) |
-| Static ELF binary (`build/free-polygon`, unstripped) | `521,736` bytes (`510 KiB`) |
+| Static ELF binary (`build/free-polygon.stripped`) | `255,432` bytes (`249 KiB`) |
+| Static ELF binary (`build/free-polygon`, unstripped) | `524,504` bytes (`510 KiB`) |
 | Idle RSS (`--mode rpc` / `mempool` / `all`) | `572` / `580` / `576 KiB` |
-| Live mainnet synced RSS (`--mode rpc`) | `2,104 KiB` (`2.05 MiB`) |
-| Live mainnet synced RSS (`--mode mempool`) | `1,252 KiB` (`1.22 MiB`) |
-| Live mainnet synced RSS (`--mode all`) | `4,832 KiB` (`4.72 MiB`, peak `5,060 KiB`) |
+| Live mainnet synced RSS (`--mode rpc`) | `2.05 to 2.2 MiB` |
+| Live mainnet synced RSS (`--mode mempool`) | `1.22 MiB` initial, `7.8 to 8.5 MiB` sustained |
+| Live mainnet synced RSS (`--mode all`) | `4.72 MiB` initial, `7.8 to 8.5 MiB` sustained |
 | Local HTTP/1.1 keep-alive `eth_chainId` (50 calls, loopback) | `0.056 ms` p50, `0.080 ms` p95 |
 | Live mainnet mempool pre-confirmation lead time (15 confirmed txs) | `733.9 ms` p50 (`380.9 ms` min, `1853.7 ms` max) |
+
+In `rpc` mode, RSS stays near `2.1 to 2.2 MiB` under live Polygon mainnet peers because mempool ring buffers are not allocated. In `mempool` and `all` modes, RSS starts at `1.2 to 4.8 MiB` and climbs to `7.8 to 8.5 MiB` under sustained live mainnet traffic as the default 8,192-entry pending ring fills with 3,500+ active transactions. Lower `--mempool-cap` (minimum `256`) to reduce sustained RSS further.
 
 ## Build Verification
 

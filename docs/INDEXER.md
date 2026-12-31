@@ -66,7 +66,7 @@ Keep an index advancing continuously behind the chain tip with a confirmation la
   --confirmations 128
 ```
 
-Interrupted runs resume cleanly from the last committed block because shard writes use temp-file + `fsync` + atomic `rename`, and tail frames validate CRC32 on startup.
+`index` rotates automatically across discovered or configured peers when a remote mainnet peer stalls, drops, or returns empty block replies. Interrupted runs resume cleanly from the last committed block because shard writes use temp-file + `fsync` + atomic `rename`, and tail frames validate CRC32 on startup.
 
 ## Serving with `--tx-index`
 

@@ -294,11 +294,16 @@ lookup_rpc:
     ret
 
 # .lq_fetch_block_header(rdi=block_num) -> rax (1 found, 0 missing, -1 err)
-# When chain_active == 1 (including inside pool_chain_rpc's borrowed peer),
-# use block_by_number_remote directly so peer_fd remains borrowed for receipt_fetch.
+# When chain_active == 1 AND peer_fd >= 0 (including inside pool_chain_rpc's
+# borrowed peer), use block_by_number_remote directly so peer_fd remains
+# borrowed for receipt_fetch. When peer_fd < 0 (unborrowed multi-peer pool),
+# delegate to pool_fetch_block_by_number.
 .lq_fetch_block_header:
     cmp qword ptr [rip+chain_active], 1
-    je block_by_number_remote
+    jne .lq_fbh_pool
+    cmp qword ptr [rip+peer_fd], 0
+    jge block_by_number_remote
+.lq_fbh_pool:
     push r12
     mov r12, rdi
     call pool_active_count

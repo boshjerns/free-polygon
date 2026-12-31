@@ -17,9 +17,23 @@
 #   --help / -h            Print CLI usage
 
 .weak fp_mainnet_bootnode_count, fp_mainnet_bootnodes
+.weak pool_enabled, discv4_fd
+.weak pool_init, pool_shutdown
+.weak pool_fill_pollfds, pool_on_poll, pool_tick, discv4_on_readable
 
 .section .text
 .global txindex_cli_main
+
+# Weak no-op fallbacks when linked standalone without peer_pool.o / discv4.o
+pool_init:
+    mov rax, -1
+    ret
+pool_shutdown:
+pool_fill_pollfds:
+pool_on_poll:
+pool_tick:
+discv4_on_readable:
+    ret
 
 # Signal handler + restorer for graceful SIGINT / SIGTERM stop during --follow
 txb_sig_handler:
@@ -67,6 +81,24 @@ txb_write_cstr:
     call txfmt_write_all
     pop r13
     pop r12
+    ret
+
+# txb_stderr_cstr(rdi=cstr) -> void
+txb_stderr_cstr:
+    mov rsi, rdi
+    mov edi, 2
+    jmp txb_write_cstr
+
+# txb_stderr_u64(rdi=val) -> void
+txb_stderr_u64:
+    sub rsp, 40
+    mov rsi, rsp
+    call u64_decimal
+    mov rdx, rax
+    mov edi, 2
+    mov rsi, rsp
+    call txfmt_write_all
+    add rsp, 40
     ret
 
 # txb_str_prefix(rdi=cstr, rsi=prefix_cstr) -> rax (ptr after prefix, or 0)
@@ -259,8 +291,14 @@ txindex_cli_main:
     mov qword ptr [rip+txb_cfg_compact], 0
     mov qword ptr [rip+txb_cfg_audit], 0
     mov qword ptr [rip+txb_peer_count], 0
+    mov qword ptr [rip+txb_peers_configured], 0
     mov qword ptr [rip+txb_stop_flag], 0
     mov qword ptr [rip+txb_owns_peer], 0
+    mov qword ptr [rip+txb_owns_pool], 0
+    mov qword ptr [rip+txb_cur_retries], 0
+    mov qword ptr [rip+txb_run_first_block], 0
+    mov qword ptr [rip+txb_blocks_indexed_run], 0
+    mov qword ptr [rip+txb_txs_indexed_run], 0
 
     # Normalize argv whether caller passed (argc, argv), (argc-1, argv+1), or flags directly
     test r12, r12
@@ -595,7 +633,7 @@ txindex_cli_main:
     call txb_install_signals
     call txb_ensure_dir
     test rax, rax
-    js .tcm_runtime_err
+    js .tcm_dir_err
 
     # Check if standalone offline --compact (no --peer, no --start-block, no --end-block, no --follow)
     cmp qword ptr [rip+txb_cfg_compact], 1
@@ -612,12 +650,12 @@ txindex_cli_main:
     mov esi, 1
     call txtail_open
     test rax, rax
-    js .tcm_runtime_err
+    js .tcm_dir_err
     call txb_run_compact
     mov r12, rax
     call txtail_close
     test r12, r12
-    js .tcm_runtime_err
+    js .tcm_compact_err
     xor eax, eax
     jmp .tcm_ret
 
@@ -636,10 +674,24 @@ txindex_cli_main:
     jmp .tcm_ret
 
 .tcm_usage_err:
+    lea rdi, [rip+msg_err_args]
+    call txb_stderr_cstr
     mov edi, 2
     lea rsi, [rip+txb_help_text]
     call txb_write_cstr
     mov eax, 2
+    jmp .tcm_ret
+
+.tcm_dir_err:
+    lea rdi, [rip+msg_err_dir]
+    call txb_stderr_cstr
+    mov eax, 1
+    jmp .tcm_ret
+
+.tcm_compact_err:
+    lea rdi, [rip+msg_err_compact]
+    call txb_stderr_cstr
+    mov eax, 1
     jmp .tcm_ret
 
 .tcm_runtime_err:
@@ -764,16 +816,151 @@ txb_ensure_dir:
 # ============================================================================
 # P2P Historical Scanner & Confirmed Live Tail (`txb_run_indexer`)
 # ============================================================================
-txb_connect_peer:
+
+# txb_pump_pool(edi=total_ms, esi=target_peers) -> pumps discv4 + non-blocking peer_pool
+txb_pump_pool:
+    cmp qword ptr [rip+pool_enabled], 1
+    jne .tpp_ret
+    push rbp
     push rbx
     push r12
     push r13
-    sub rsp, 16
+    sub rsp, 8
+    mov ebx, edi
+    mov r13, rsi
+    test ebx, ebx
+    jnz .tpp_multi
+    # Single 0ms non-blocking pump
+    xor ebp, ebp
+    mov edx, 0
+    jmp .tpp_once
+.tpp_multi:
+    lea ebp, [rbx+49]
+    mov eax, ebp
+    xor edx, edx
+    mov ecx, 50
+    div ecx
+    mov ebp, eax
+.tpp_loop:
+    cmp qword ptr [rip+txb_stop_flag], 0
+    jne .tpp_done
+    test r13, r13
+    jz .tpp_step
+    call pool_active_count
+    cmp rax, r13
+    jae .tpp_done
+.tpp_step:
+    test ebp, ebp
+    jz .tpp_done
+    dec ebp
+    mov edx, 50
+.tpp_once:
+    push rdx
+    lea rdi, [rip+txb_pollfds+8]
+    call pool_fill_pollfds
+    pop rdx
+    mov rax, [rip+discv4_fd]
+    mov dword ptr [rip+txb_pollfds], eax
+    mov word ptr [rip+txb_pollfds+4], 1
+    mov word ptr [rip+txb_pollfds+6], 0
+    mov eax, 7
+    lea rdi, [rip+txb_pollfds]
+    mov esi, 65
+    syscall
+    call io_now
+    mov r12, rax
+    test word ptr [rip+txb_pollfds+6], 1
+    jz .tpp_pool
+    mov rdi, r12
+    call discv4_on_readable
+.tpp_pool:
+    lea rdi, [rip+txb_pollfds+8]
+    mov rsi, r12
+    call pool_on_poll
+    mov rdi, r12
+    call pool_tick
+    test ebx, ebx
+    jnz .tpp_loop
+.tpp_done:
+    add rsp, 8
+    pop r13
+    pop r12
+    pop rbx
+    pop rbp
+.tpp_ret:
+    ret
+
+txb_connect_peer:
+    push rbp
+    push rbx
+    push r12
+    push r13
+    sub rsp, 24
+
+    # Mode A: Multi-peer discv4 pool (`pool_enabled == 1`), or bootstrap it if no explicit --peer was given!
+    cmp qword ptr [rip+pool_enabled], 1
+    je .tcp_pool_mode
+    cmp qword ptr [rip+txb_peer_count], 0
+    jne .tcp_direct_mode
+    cmp qword ptr [rip+peers_count], 0
+    jne .tcp_direct_mode
+    cmp qword ptr [rip+fp_cfg_no_discovery], 0
+    jne .tcp_direct_mode
+    # Bootstrap discv4 multi-peer pool (e.g. when --compact was combined with --start-block/--end-block)
+    mov eax, 1
+    cpuid
+    test ecx, 0x02000000
+    jz .tcp_direct_mode
+    mov qword ptr [rip+pool_enabled], 1
+    call pool_init
+    test eax, eax
+    js .tcp_pool_init_failed
+    mov qword ptr [rip+txb_owns_pool], 1
+    mov qword ptr [rip+chain_active], 0
+    jmp .tcp_pool_mode
+.tcp_pool_init_failed:
+    mov qword ptr [rip+pool_enabled], 0
+    jmp .tcp_direct_mode
+
+.tcp_pool_mode:
+    call pool_active_count
+    cmp rax, 4
+    jae .tcp_ok
+    test rax, rax
+    jz .tcp_pool_wait_zero
+    # Have 1..3 peers: briefly pump up to 1s so in-flight handshakes join the pool
+    mov edi, 1000
+    mov esi, 5
+    call txb_pump_pool
     call pool_active_count
     test rax, rax
     jnz .tcp_ok
+.tcp_pool_wait_zero:
+    lea rdi, [rip+msg_wait_peers]
+    call txb_stderr_cstr
+    mov edi, 5000
+    mov esi, 3
+    call txb_pump_pool
+    call pool_active_count
+    cmp rax, 2
+    jae .tcp_ok
+    mov edi, 10000
+    mov esi, 1
+    call txb_pump_pool
+    call pool_active_count
+    test rax, rax
+    jnz .tcp_ok
+    jmp .tcp_bad
+
+.tcp_direct_mode:
+    # Mode B: Explicit `--peer` list or built-in bootnode fallback
     cmp qword ptr [rip+chain_active], 1
-    je .tcp_ok
+    jne .tcp_check_cfg_once
+    cmp qword ptr [rip+peer_fd], 0
+    jge .tcp_ok
+.tcp_check_cfg_once:
+    cmp qword ptr [rip+txb_peers_configured], 1
+    je .tcp_try_connect
     cmp qword ptr [rip+txb_peer_count], 0
     je .tcp_check_existing_peers
     mov rdi, [rip+txb_peer_count]
@@ -781,11 +968,12 @@ txb_connect_peer:
     call peers_configure
     test eax, eax
     js .tcp_bad
+    mov qword ptr [rip+txb_peers_configured], 1
     jmp .tcp_try_connect
 
 .tcp_check_existing_peers:
     cmp qword ptr [rip+peers_count], 0
-    jne .tcp_try_connect
+    jne .tcp_mark_configured
     # Format built-in Polygon mainnet bootnodes if available
     mov r12, [rip+fp_mainnet_bootnode_count]
     test r12, r12
@@ -799,7 +987,6 @@ txb_connect_peer:
 .tcp_bn_loop:
     cmp rbx, r12
     jae .tcp_bn_cfg
-    # Format IP.IP.IP.IP:PORT:HEX128 into stack/path scratch and call txb_parse_peer_colon
     lea rdi, [rip+txb_path_a]
     movzx eax, byte ptr [r13]
     push rdi
@@ -864,17 +1051,47 @@ txb_connect_peer:
     call peers_configure
     test eax, eax
     js .tcp_bad
+.tcp_mark_configured:
+    mov qword ptr [rip+txb_peers_configured], 1
 
 .tcp_try_connect:
+    cmp qword ptr [rip+peers_count], 0
+    je .tcp_bad
+    mov ebp, 3
+.tcp_round:
+    cmp qword ptr [rip+txb_stop_flag], 0
+    jne .tcp_bad
     mov r12, [rip+peers_count]
-    test r12, r12
-    jz .tcp_bad
 .tcp_attempt:
+    cmp qword ptr [rip+txb_stop_flag], 0
+    jne .tcp_bad
     mov qword ptr [rip+peer_fd], -1
     mov qword ptr [rip+chain_active], 0
     call peers_select
     test rax, rax
+    jnz .tcp_dial_selected
+    # All configured peers are in brief backoff: sleep 350ms and clear cooldown for retry
+    mov qword ptr [rsp+0], 0
+    mov qword ptr [rsp+8], 350000000
+    mov eax, 35
+    lea rdi, [rsp+0]
+    xor esi, esi
+    syscall
+    xor ecx, ecx
+    lea rdx, [rip+peers_records]
+.tcp_clear_cd:
+    cmp rcx, [rip+peers_count]
+    jae .tcp_reselect
+    mov rax, rcx
+    shl rax, 6
+    mov qword ptr [rdx+rax+24], 0
+    inc rcx
+    jmp .tcp_clear_cd
+.tcp_reselect:
+    call peers_select
+    test rax, rax
     jz .tcp_bad
+.tcp_dial_selected:
     call head_configure
     call peer_connect
     test rax, rax
@@ -904,6 +1121,8 @@ txb_connect_peer:
     call peers_failed
     dec r12
     jnz .tcp_attempt
+    dec ebp
+    jnz .tcp_round
     jmp .tcp_bad
 
 .tcp_ok:
@@ -912,10 +1131,52 @@ txb_connect_peer:
 .tcp_bad:
     mov rax, -1
 .tcp_ret:
-    add rsp, 16
+    add rsp, 24
     pop r13
     pop r12
     pop rbx
+    pop rbp
+    ret
+
+# txb_rotate_peer_at_block(rdi=block_num, rsi=attempt_num)
+# Logs rotation diagnostic to stderr and switches to a fresh peer / replenishes pool.
+txb_rotate_peer_at_block:
+    push r12
+    push r13
+    sub rsp, 8
+    mov r12, rdi
+    mov r13, rsi
+    lea rdi, [rip+msg_rot_p1]
+    call txb_stderr_cstr
+    mov rdi, r12
+    call txb_stderr_u64
+    lea rdi, [rip+msg_rot_p2]
+    call txb_stderr_cstr
+    mov rdi, r13
+    call txb_stderr_u64
+    lea rdi, [rip+msg_rot_p3]
+    call txb_stderr_cstr
+
+    cmp qword ptr [rip+pool_enabled], 1
+    jne .trpb_direct
+    mov edi, 1500
+    xor esi, esi
+    call txb_pump_pool
+    call txb_connect_peer
+    jmp .trpb_done
+
+.trpb_direct:
+    mov rdi, [rip+peer_fd]
+    call txfmt_close_fd
+    mov qword ptr [rip+peer_fd], -1
+    mov qword ptr [rip+chain_active], 0
+    mov qword ptr [rip+txb_owns_peer], 0
+    call peers_failed
+    call txb_connect_peer
+.trpb_done:
+    add rsp, 8
+    pop r13
+    pop r12
     ret
 
 # txb_refresh_head() -> polls unsolicited announcements & probes forward for new canonical blocks
@@ -923,9 +1184,13 @@ txb_refresh_head:
     push rbx
     push r12
     sub rsp, 24
-    call pool_active_count
-    test rax, rax
-    jnz .trh_done
+    cmp qword ptr [rip+pool_enabled], 1
+    jne .trh_direct
+    mov edi, 50
+    xor esi, esi
+    call txb_pump_pool
+    jmp .trh_done
+.trh_direct:
     cmp qword ptr [rip+chain_active], 1
     jne .trh_done
     mov edi, 5000
@@ -1008,18 +1273,22 @@ txb_run_indexer:
     push r15
     sub rsp, 56
     mov qword ptr [rip+txb_blocks_indexed_run], 0
+    mov qword ptr [rip+txb_txs_indexed_run], 0
+    mov qword ptr [rip+txb_cur_retries], 0
     mov rdi, [rip+txb_cfg_dir]
     mov esi, 1
     call txtail_open
     test rax, rax
-    js .tri_bad
+    js .tri_err_dir
     call txb_connect_peer
     test rax, rax
-    js .tri_close_bad
+    js .tri_err_connect
 
-    # Startup revalidation of existing tail blocks against canonical peer chain
+    # Startup revalidation of existing tail blocks against canonical peer chain (with peer retry)
     cmp qword ptr [rip+txtail_block_count], 0
     je .tri_pick_start
+    mov ebp, 1
+.tri_reval_retry:
     mov edi, 15000
     call io_begin
     mov rdi, [rip+txtail_last_block]
@@ -1027,7 +1296,16 @@ txb_run_indexer:
     mov r12, rax
     call io_end
     test r12, r12
-    js .tri_close_bad
+    jns .tri_pick_start
+    cmp qword ptr [rip+txb_stop_flag], 0
+    jne .tri_finish_ok
+    cmp ebp, 6
+    ja .tri_err_reval
+    mov rdi, [rip+txtail_last_block]
+    mov rsi, rbp
+    call txb_rotate_peer_at_block
+    inc ebp
+    jmp .tri_reval_retry
 
 .tri_pick_start:
     cmp qword ptr [rip+txtail_block_count], 0
@@ -1051,12 +1329,14 @@ txb_run_indexer:
     jne .tri_finish_ok
     call txb_connect_peer
     test rax, rax
-    js .tri_check_follow_retry
+    js .tri_outer_conn_fail
     call txb_refresh_head
 
     # Check if confirmed tail tip reorganized at same height while following
     cmp qword ptr [rip+txtail_block_count], 0
     je .tri_calc_target
+    cmp qword ptr [rip+txb_cfg_follow], 1
+    jne .tri_calc_target
     mov edi, 10000
     call io_begin
     mov rdi, [rip+txtail_last_block]
@@ -1067,7 +1347,6 @@ txb_run_indexer:
     js .tri_check_follow_retry
     cmp qword ptr [rip+txtail_block_count], 0
     jne .tri_update_cur_after_sync
-    # Entire tail was rewound
     mov r12, [rip+txb_manifest_buf+32]
     cmp r12, [rip+txb_manifest_buf+24]
     ja .tri_calc_target
@@ -1111,18 +1390,28 @@ txb_run_indexer:
     cmp r12, r13
     jae .tri_after_scan
 
+    cmp qword ptr [rip+pool_enabled], 1
+    jne .tri_fetch_direct_mode
+
+    # Pool mode (`pool_enabled == 1`): pump non-blocking pool sockets & fetch across active peer pool!
+    xor edi, edi
+    xor esi, esi
+    call txb_pump_pool
     mov edi, 15000
     call io_begin
-    cmp qword ptr [rip+chain_active], 1
-    je .tri_fetch_direct
-    call pool_active_count
-    test rax, rax
-    jz .tri_fetch_direct
     mov rdi, r12
     call pool_fetch_block_by_number
     cmp rax, 1
-    je .tri_got_header
-.tri_fetch_direct:
+    jne .tri_fetch_fail
+    jmp .tri_got_header
+
+.tri_fetch_direct_mode:
+    mov edi, 15000
+    call io_begin
+    cmp qword ptr [rip+chain_active], 1
+    jne .tri_fetch_fail
+    cmp qword ptr [rip+peer_fd], 0
+    jl .tri_fetch_fail
     mov rdi, r12
     call block_range_select
     cmp rax, 1
@@ -1166,7 +1455,7 @@ txb_run_indexer:
     mov rbx, rax
     call io_end
     test rbx, rbx
-    js .tri_close_bad
+    js .tri_fetch_fail
     cmp qword ptr [rip+txtail_block_count], 0
     je .tri_reset_start_reorg
     mov r12, [rip+txtail_last_block]
@@ -1184,13 +1473,20 @@ txb_run_indexer:
     js .tri_fetch_fail
 .tri_body_verified:
     call io_end
+    mov qword ptr [rip+txb_cur_retries], 0
+    cmp qword ptr [rip+txb_blocks_indexed_run], 0
+    jne .tri_append_now
+    mov [rip+txb_run_first_block], r12
+.tri_append_now:
+    mov rbx, [rip+block_tx_count]
     mov rdi, r12
     lea rsi, [rip+block_hash]
     lea rdx, [rip+block_tx_hashes]
-    mov rcx, [rip+block_tx_count]
+    mov rcx, rbx
     call txtail_append_block
     test rax, rax
-    js .tri_close_bad
+    js .tri_err_disk
+    add [rip+txb_txs_indexed_run], rbx
     inc r12
     inc qword ptr [rip+txb_blocks_indexed_run]
     test r12, 63
@@ -1201,9 +1497,30 @@ txb_run_indexer:
 .tri_fetch_fail:
     call io_end
     call block_range_release
+    cmp qword ptr [rip+txb_stop_flag], 0
+    jne .tri_finish_ok
+    mov rax, [rip+txb_cur_retries]
+    inc rax
+    mov [rip+txb_cur_retries], rax
+    cmp rax, 8
+    ja .tri_retries_exhausted
+    mov rdi, r12
+    mov rsi, rax
+    call txb_rotate_peer_at_block
+    cmp qword ptr [rip+txb_stop_flag], 0
+    jne .tri_finish_ok
+    jmp .tri_scan_loop
+
+.tri_retries_exhausted:
     cmp qword ptr [rip+txb_cfg_follow], 1
-    je .tri_check_follow_retry
-    jmp .tri_close_bad
+    jne .tri_err_block_exhausted
+    mov qword ptr [rip+txb_cur_retries], 0
+    jmp .tri_sleep_follow
+
+.tri_outer_conn_fail:
+    cmp qword ptr [rip+txb_cfg_follow], 1
+    je .tri_sleep_follow
+    jmp .tri_err_connect
 
 .tri_after_scan:
     call block_range_release
@@ -1219,7 +1536,7 @@ txb_run_indexer:
 
 .tri_check_follow_retry:
     cmp qword ptr [rip+txb_cfg_follow], 1
-    jne .tri_close_bad
+    jne .tri_err_reval
     cmp qword ptr [rip+txb_stop_flag], 0
     jne .tri_finish_ok
 .tri_sleep_follow:
@@ -1235,15 +1552,52 @@ txb_run_indexer:
     call block_range_release
     call block_body_release
     call txtail_sync
+    # Emit concise completion summary to stderr
+    cmp qword ptr [rip+txb_blocks_indexed_run], 0
+    je .tri_msg_uptodate
+    lea rdi, [rip+msg_done_p1]
+    call txb_stderr_cstr
+    mov rdi, [rip+txb_run_first_block]
+    call txb_stderr_u64
+    lea rdi, [rip+msg_done_p2]
+    call txb_stderr_cstr
+    mov rdi, r12
+    call txb_stderr_u64
+    lea rdi, [rip+msg_done_p3]
+    call txb_stderr_cstr
+    mov rdi, [rip+txb_blocks_indexed_run]
+    call txb_stderr_u64
+    lea rdi, [rip+msg_done_p4]
+    call txb_stderr_cstr
+    mov rdi, [rip+txb_txs_indexed_run]
+    call txb_stderr_u64
+    lea rdi, [rip+msg_done_p5]
+    call txb_stderr_cstr
+    jmp .tri_maybe_compact
+.tri_msg_uptodate:
+    lea rdi, [rip+msg_uptodate_p1]
+    call txb_stderr_cstr
+    mov rdi, r12
+    call txb_stderr_u64
+    lea rdi, [rip+msg_uptodate_p2]
+    call txb_stderr_cstr
+
+.tri_maybe_compact:
     cmp qword ptr [rip+txb_cfg_compact], 1
     jne .tri_close_ok
     cmp qword ptr [rip+txb_stop_flag], 0
     jne .tri_close_ok
     call txb_run_compact
     test rax, rax
-    js .tri_close_bad
+    js .tri_err_compact
 .tri_close_ok:
     call txtail_close
+    cmp qword ptr [rip+txb_owns_pool], 1
+    jne .tri_chk_own_peer_ok
+    call pool_shutdown
+    mov qword ptr [rip+pool_enabled], 0
+    mov qword ptr [rip+txb_owns_pool], 0
+.tri_chk_own_peer_ok:
     cmp qword ptr [rip+txb_owns_peer], 1
     jne .tri_ok_ret
     mov rdi, [rip+peer_fd]
@@ -1255,10 +1609,45 @@ txb_run_indexer:
     xor eax, eax
     jmp .tri_ret
 
+.tri_err_dir:
+    lea rdi, [rip+msg_err_dir]
+    call txb_stderr_cstr
+    jmp .tri_close_bad
+.tri_err_connect:
+    lea rdi, [rip+msg_err_connect]
+    call txb_stderr_cstr
+    jmp .tri_close_bad
+.tri_err_reval:
+    lea rdi, [rip+msg_err_reval]
+    call txb_stderr_cstr
+    jmp .tri_close_bad
+.tri_err_disk:
+    lea rdi, [rip+msg_err_disk]
+    call txb_stderr_cstr
+    jmp .tri_close_bad
+.tri_err_compact:
+    lea rdi, [rip+msg_err_compact]
+    call txb_stderr_cstr
+    jmp .tri_close_bad
+.tri_err_block_exhausted:
+    lea rdi, [rip+msg_err_blk_p1]
+    call txb_stderr_cstr
+    mov rdi, r12
+    call txb_stderr_u64
+    lea rdi, [rip+msg_err_blk_p2]
+    call txb_stderr_cstr
+
 .tri_close_bad:
     call block_range_release
     call block_body_release
+    call txtail_sync
     call txtail_close
+    cmp qword ptr [rip+txb_owns_pool], 1
+    jne .tri_chk_own_peer_bad
+    call pool_shutdown
+    mov qword ptr [rip+pool_enabled], 0
+    mov qword ptr [rip+txb_owns_pool], 0
+.tri_chk_own_peer_bad:
     cmp qword ptr [rip+txb_owns_peer], 1
     jne .tri_bad
     mov rdi, [rip+peer_fd]
@@ -1909,6 +2298,12 @@ txb_run_compact:
     js .trc_bad
     mov rdi, [rip+txb_cfg_dir]
     call txfmt_fsync_dir
+    lea rdi, [rip+msg_cmp_p1]
+    call txb_stderr_cstr
+    mov rdi, [rsp+32]
+    call txb_stderr_u64
+    lea rdi, [rip+msg_cmp_p2]
+    call txb_stderr_cstr
     xor eax, eax
     jmp .trc_ret
 
@@ -2561,6 +2956,34 @@ aud_ok_p7: .ascii ",\"tail_records\":"
 aud_ok_p8: .ascii ",\"total_records\":"
 .equ aud_ok_p8_len, . - aud_ok_p8
 
+msg_wait_peers:  .asciz "index: waiting for Polygon P2P peers...\n"
+msg_rot_p1:      .asciz "index: peer failed at block "
+msg_rot_p2:      .asciz ", rotating (retry "
+msg_rot_p3:      .asciz "/8)...\n"
+msg_done_p1:     .asciz "index: indexed blocks ["
+msg_done_p2:     .asciz ", "
+msg_done_p3:     .asciz ") ("
+msg_done_p4:     .asciz " blocks, "
+msg_done_p5:     .asciz " txs)\n"
+msg_uptodate_p1: .asciz "index: up to date at block "
+msg_uptodate_p2: .asciz " (0 new blocks)\n"
+msg_cmp_p1:      .asciz "index: compacted 256 shards ("
+msg_cmp_p2:      .asciz " total records)\n"
+
+msg_err_args:    .asciz "index: error: invalid or missing CLI arguments\n"
+msg_err_dir:     .asciz "index: error: failed to initialize or validate index directory\n"
+msg_err_connect: .asciz "index: error: unable to connect to any Polygon P2P peer\n"
+msg_err_reval:   .asciz "index: error: failed to revalidate tail against peer chain\n"
+msg_err_disk:    .asciz "index: error: failed writing to tail log\n"
+msg_err_compact: .asciz "index: error: shard compaction failed\n"
+msg_err_blk_p1:  .asciz "index: error: failed to fetch verified block "
+msg_err_blk_p2:  .asciz " after 8 peer retries\n"
+
+.section .data
+.balign 8
+pool_enabled: .quad 0
+discv4_fd:    .quad -1
+
 .section .bss
 .balign 16
 txb_cfg_dir:            .quad 0
@@ -2575,9 +2998,15 @@ txb_cfg_bucket_bits:    .quad 0
 txb_cfg_compact:        .quad 0
 txb_cfg_audit:          .quad 0
 txb_peer_count:         .quad 0
+txb_peers_configured:   .quad 0
 txb_stop_flag:          .quad 0
 txb_owns_peer:          .quad 0
+txb_owns_pool:          .quad 0
+txb_cur_retries:        .quad 0
+txb_run_first_block:    .quad 0
 txb_blocks_indexed_run: .quad 0
+txb_txs_indexed_run:    .quad 0
+txb_pollfds:            .skip 65 * 8
 
 txb_manifest_buf:       .skip 64
 txb_peer_triples:       .skip 16 * 24

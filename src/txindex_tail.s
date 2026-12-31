@@ -1156,7 +1156,10 @@ txtail_sync_peer_ancestors:
     cmp r14, r12
     ja .tspa_rewind_one
     cmp qword ptr [rip+chain_active], 1
-    je .tspa_remote_hdr
+    jne .tspa_try_pool_hdr
+    cmp qword ptr [rip+peer_fd], 0
+    jge .tspa_remote_hdr
+.tspa_try_pool_hdr:
     call pool_active_count
     test rax, rax
     jz .tspa_remote_hdr
@@ -1194,7 +1197,10 @@ txtail_sync_peer_ancestors:
     cmp rbx, r12
     ja .tspa_done
     cmp qword ptr [rip+chain_active], 1
-    je .tspa_rep_remote
+    jne .tspa_try_pool_rep
+    cmp qword ptr [rip+peer_fd], 0
+    jge .tspa_rep_remote
+.tspa_try_pool_rep:
     call pool_active_count
     test rax, rax
     jz .tspa_rep_remote
