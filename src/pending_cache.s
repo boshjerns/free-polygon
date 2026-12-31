@@ -2,10 +2,23 @@
 .section .text
 .global pending_find, pending_raw, pending_json, pending_remove, pending_mined
 .global pending_tick, pending_event_next, pending_cache_clear, pending_cache_add
+.global pending_remove_hash_silent, pending_notify_external_tx
 .global pending_generation, pending_count, pending_mapped, pending_entries, pending_decode
+
+.weak mempool_ring_find_compat, mempool_ring_remove_hash
+.weak mempool_on_local_tx, mempool_on_pending_mined_bridge, mempool_tick_from_pending
+mempool_ring_find_compat:
+mempool_ring_remove_hash:
+    xor eax, eax
+    ret
+mempool_on_local_tx:
+mempool_on_pending_mined_bridge:
+mempool_tick_from_pending:
+    ret
 
 # Serialized observed-transaction cache. Entries80: hash32,ptr,len,expiryMS,
 # additionSequence,type,mappingBytes. Max256 entries/4MiB mapped, TTL10minutes.
+# Synced seamlessly with expanded mempool_ring when mempool engine is active.
 pending_tick:
     push r12
     call io_now
@@ -25,6 +38,7 @@ pending_tick:
     cmp r12, rax
     jb .pt_slot
     call pending_request_tick
+    call mempool_tick_from_pending
     pop r12
     ret
 
@@ -34,8 +48,14 @@ pending_find:
     call pending_tick
     mov rdi, r12
     call .pc_find
+    test rax, rax
+    jnz .pf_done
+    mov rdi, r12
+    call mempool_ring_find_compat
+.pf_done:
     pop r12
     ret
+
 .pc_find:
     lea rax, [rip+pending_entries]
     lea r8, [rip+pending_entries+256*80]
@@ -75,16 +95,31 @@ pending_raw:
     ret
 
 pending_json:
-    sub rsp, 8
+    push r12
     call pending_find
     test rax, rax
     jz .pj_done
-    mov rdi, [rax+32]
-    mov rsi, [rax+40]
+    mov r12, rax
+    mov rdi, [r12+32]
+    cmp rdi, [rip+pending_decode]
+    jne .pj_decode
+    mov rsi, [r12+40]
+    cmp rsi, [rip+pending_decode+8]
+    jne .pj_decode
+    mov rdi, r12
+    lea rsi, [rip+pending_decode+0x60]
+    mov edx, 32
+    call bytes_equal
+    test eax, eax
+    jnz .pj_format
+.pj_decode:
+    mov rdi, [r12+32]
+    mov rsi, [r12+40]
     lea rdx, [rip+pending_decode]
     call tx_decode
     test eax, eax
     js .pj_bad
+.pj_format:
     lea rdi, [rip+pending_decode]
     xor esi, esi
     call tx_json
@@ -95,20 +130,50 @@ pending_json:
 .pj_bad:
     mov eax, -1
 .pj_done:
-    add rsp, 8
+    pop r12
     ret
 
 pending_remove:
+    push r12
+    push r13
     sub rsp, 8
-    call pending_find
+    mov r12, rdi
+    xor r13d, r13d
+    call pending_tick
+    mov rdi, r12
+    call .pc_find
     test rax, rax
-    jz .prem_done
+    jz .prem_ring
     mov rdi, rax
     call .pc_remove_slot
-    mov eax, 1
-.prem_done:
+    mov r13d, 1
+.prem_ring:
+    mov rdi, r12
+    call mempool_ring_remove_hash
+    or r13d, eax
+    mov eax, r13d
+    add rsp, 8
+    pop r13
+    pop r12
+    ret
+
+# Remove matching hash from local pending_entries only (called by mempool_confirm).
+pending_remove_hash_silent:
+    sub rsp, 8
+    call .pc_find
+    test rax, rax
+    jz .prhs_done
+    mov rdi, rax
+    call .pc_remove_slot
+.prhs_done:
     add rsp, 8
     ret
+
+# Publish addition event into pending_events for eth_newPendingTransactionFilter / eth_subscribe.
+pending_notify_external_tx:
+    mov rsi, rdi
+    mov edi, 1
+    jmp .pc_event
 
 # Call only for a verified canonical head body, never a historical query.
 pending_mined:
@@ -120,6 +185,9 @@ pending_mined:
     cmp r13, 8192
     ja .pm_bad
     call pending_tick
+    mov rdi, r12
+    mov rsi, r13
+    call mempool_on_pending_mined_bridge
 .pm_loop:
     test r13, r13
     jz .pm_good
@@ -166,10 +234,15 @@ pending_cache_add:
     jz .pca_bad
     cmp rsi, 60000
     ja .pca_bad
-    mov rdi, rdx
-    call pending_find
+    call pending_tick
+    mov rdi, [rsp]
+    call .pc_find
     test rax, rax
     jnz .pca_duplicate
+    mov rdi, [rsp]
+    call mempool_ring_find_compat
+    test rax, rax
+    jnz .pca_duplicate_ring
     test r14, r14
     jnz .pca_allocated
     mov eax, 9
@@ -227,12 +300,17 @@ pending_cache_add:
     mov rsi, r15
     call .pc_event
     mov [r15+56], rax
+    mov rdi, r14
+    mov rsi, r13
+    mov rdx, r15
+    call mempool_on_local_tx
     xor eax, eax
     jmp .pca_return
 .pca_duplicate:
     mov rdx, [rip+pending_now]
     add rdx, 600000
     mov [rax+48], rdx
+.pca_duplicate_ring:
     mov ebx, 1
     jmp .pca_drop_owned
 .pca_bad:

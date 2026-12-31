@@ -2,6 +2,83 @@
 .section .text
 .global pending_observe, pending_peer_reset, pending_request_tick
 .global pending_request_id, pending_request_count
+.global pending_encode_get_pooled
+
+# Multi-peer RLP encoder for ETH/68-69 GetPooledTransactions (0x19):
+# pending_encode_get_pooled(rdi=req_id, rsi=hashes32_ptr, rdx=count, rcx=out_buf, r8=out_cap)
+# -> rax (encoded_bytes or -1)
+pending_encode_get_pooled:
+    test rdx, rdx
+    jz .pegp_bad
+    cmp rdx, 256
+    ja .pegp_bad
+    push rbx
+    push r12
+    push r13
+    push r14
+    push r15
+    sub rsp, 32
+    mov r12, rdi
+    mov r13, rsi
+    mov r14, rdx
+    mov r15, rcx
+    imul rax, rdx, 33
+    add rax, 32
+    cmp rax, r8
+    ja .pegp_fail
+
+    lea rbx, [r15+16]
+    mov rdi, r12
+    mov rsi, rbx
+    call rlp_u64
+    add rbx, rax
+    imul rdi, r14, 33
+    mov esi, 1
+    mov rdx, rbx
+    call rlp_prefix
+    add rbx, rax
+    mov r12, r14
+.pegp_hash:
+    mov byte ptr [rbx], 0xa0
+    lea rdi, [rbx+1]
+    mov rsi, r13
+    mov ecx, 4
+    rep movsq
+    mov rbx, rdi
+    add r13, 32
+    dec r12
+    jnz .pegp_hash
+
+    lea r12, [r15+16]
+    mov r13, rbx
+    sub r13, r12
+    mov rdi, r13
+    mov esi, 1
+    mov rdx, rsp
+    call rlp_prefix
+    mov r14, rax
+    mov rdi, r15
+    mov rsi, rsp
+    mov rcx, rax
+    rep movsb
+    mov rsi, r12
+    mov rcx, r13
+    rep movsb
+    lea rax, [r13+r14]
+    jmp .pegp_ret
+.pegp_fail:
+    mov rax, -1
+.pegp_ret:
+    add rsp, 32
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+    ret
+.pegp_bad:
+    mov rax, -1
+    ret
 
 pending_peer_reset:
     mov qword ptr [rip+pending_request_id], 0
@@ -23,7 +100,17 @@ pending_request_tick:
 # ETH69 use the same transaction and pooled-hash envelope formats here.
 pending_observe:
     cmp edi, 0x12
-    je .po_start
+    jne .po_check_range
+    cmp qword ptr [rip+mempool_initialized], 1
+    jne .po_start
+    cmp [rip+mempool_last_wire_ptr], rsi
+    jne .po_start
+    cmp [rip+mempool_last_wire_len], rdx
+    jne .po_start
+    mov qword ptr [rip+mempool_last_wire_ptr], 0
+    xor eax, eax
+    ret
+.po_check_range:
     cmp edi, 0x18
     jb .po_ignore
     cmp edi, 0x1a
@@ -541,4 +628,8 @@ pending_requested: .skip 64*48
 pending_batch: .skip 128*64
 pending_reply_seen: .skip 256*32
 pending_wire_buffer: .skip 65536
+.weak mempool_initialized, mempool_last_wire_ptr, mempool_last_wire_len
+mempool_initialized: .quad 0
+mempool_last_wire_ptr: .quad 0
+mempool_last_wire_len: .quad 0
 .section .note.GNU-stack,"",@progbits

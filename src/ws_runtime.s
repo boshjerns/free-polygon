@@ -1,15 +1,22 @@
 .intel_syntax noprefix
+.equ WS_SLOTS,128
+.equ WS_SLOT_MASK,127
+.equ WS_SLOT_SHIFT,7
 .equ WS_INPUT,139264
 .equ WS_MESSAGE,131072
 .equ WS_OUTPUT,16777216
 .equ WS_BUDGET,67108864
 .section .text
 .global ws_slot_init,ws_upgrade,ws_service,ws_drop
-.global ws_send,ws_close,ws_current_token
-.weak ws_on_close,ws_on_tick
-# Strong subscription implementations may replace these safe-boundary hooks.
+.global ws_send,ws_send_bounded,ws_try_flush_token,ws_close,ws_current_token
+.weak ws_on_close,ws_on_tick,mempool_ws_handle_msg,mempool_ws_on_close
+# Strong subscription and mempool implementations replace these safe-boundary hooks.
+mempool_ws_handle_msg:
+    xor eax,eax
+    ret
 ws_on_close:
 ws_on_tick:
+mempool_ws_on_close:
     ret
 
 # Context256: token0,slot8,poll16,input24,head32,tail40,queuedBytes48,
@@ -17,6 +24,8 @@ ws_on_tick:
 # pingSince112,pingPayload120. Flags:1 close sent,2 close received,4 force drop.
 # Queue node:next0,mapSize8,wirePtr16,wireLen24,sent32,payload starts80.
 ws_slot_init:
+    cmp rdi,WS_SLOTS
+    jae .wsi_oob
     push r12
     mov r12,rdi
     shl r12,8
@@ -33,10 +42,13 @@ ws_slot_init:
     mov [r12+16],r9
     mov [r12+24],r10
     pop r12
+.wsi_oob:
     ret
 
 # Called after GET bytes arrive. ->1 upgraded,0 incomplete,-1bad,-2version.
 ws_upgrade:
+    cmp rdi,WS_SLOTS
+    jae .wup_oob
     push rbx
     push r12
     push r13
@@ -71,7 +83,7 @@ ws_upgrade:
     rep movsb
     inc qword ptr [rip+ws_generation]
     mov rax,[rip+ws_generation]
-    shl rax,6
+    shl rax,WS_SLOT_SHIFT
     or rax,rbx
     mov [r12],rax
     mov rdi,[r12+8]
@@ -96,11 +108,14 @@ ws_upgrade:
     pop r12
     pop rbx
     ret
+.wup_oob:
+    mov rax,-3
+    ret
 
 # Exact token lookup; rejects stale generations and closing connections.
 .ws_lookup:
     mov rax,rdi
-    and eax,63
+    and eax,WS_SLOT_MASK
     shl rax,8
     lea r8,[rip+ws_contexts]
     add rax,r8
@@ -130,6 +145,62 @@ ws_send:
 .ws_send_closed:
     mov rax,-1
     add rsp,8
+    ret
+
+# Bounded send enforcing caller-supplied per-connection queued-byte ceiling (e.g. 2 MiB).
+# (rdi=ws_token, rsi=payload, rdx=len, rcx=max_queued_bytes) -> 0 ok, -1 closed, -2 slow_consumer
+ws_send_bounded:
+    push r12
+    mov r12,rcx
+    call .ws_lookup
+    test rax,rax
+    jz .wsb_closed
+    lea rcx,[rdx+80+4095]
+    and rcx,-4096
+    cmp rcx,r12
+    ja .wsb_full
+    mov r8,r12
+    sub r8,rcx
+    cmp [rax+48],r8
+    ja .wsb_full
+    mov rdi,rax
+    mov ecx,1
+    call .ws_enqueue
+    pop r12
+    ret
+.wsb_full:
+    mov rax,-2
+    pop r12
+    ret
+.wsb_closed:
+    mov rax,-1
+    pop r12
+    ret
+
+# Non-blocking immediate opportunistic flush by token (also flushes enqueued 1013 close frame).
+# Never closes fd directly so main/epoll remains sole fd owner.
+ws_try_flush_token:
+    test rdi,rdi
+    jz .wtft_ret
+    mov rax,rdi
+    and eax,WS_SLOT_MASK
+    shl rax,8
+    lea r8,[rip+ws_contexts]
+    add rax,r8
+    cmp [rax],rdi
+    jne .wtft_ret
+    test qword ptr [rax+96],4
+    jnz .wtft_ret
+    push r12
+    mov r12,rax
+    mov rdi,rax
+    call .ws_flush
+    test rax,rax
+    jns .wtft_ok
+    or qword ptr [r12+96],4
+.wtft_ok:
+    pop r12
+.wtft_ret:
     ret
 
 # Public asynchronous closing handshake. If no room remains even for close,
@@ -367,6 +438,8 @@ ws_close:
 
 # (slot index,monotonic seconds) ->0 keep,-1 drop. Main remains sole fd owner.
 ws_service:
+    cmp rdi,WS_SLOTS
+    jae .ws_oob_die
     push rbx
     push r12
     push r13
@@ -485,14 +558,7 @@ ws_service:
     cmp rax,WS_MESSAGE
     ja .ws_too_large
     cmp qword ptr [rsp+8],0
-    je .ws_fragment_capacity
-    mov rdi,r12
-    mov esi,WS_OUTPUT
-    call .ws_node_new
-    test rax,rax
-    js .ws_busy
-    mov [rsp+80],rax
-    jmp .ws_unmask_data
+    jne .ws_unmask_data
 .ws_fragment_capacity:
     cmp qword ptr [r12+56],0
     jne .ws_unmask_data
@@ -540,13 +606,44 @@ ws_service:
     mov [rsp+64],rax
     mov rax,[rsp]
 .ws_body_type:
+    mov [rsp+72],rax
     cmp eax,1
-    jne .ws_rpc
+    jne .ws_alloc_rpc
     mov rdi,[rsp+56]
     mov rsi,[rsp+64]
     call ws_utf8
     test eax,eax
     jnz .ws_invalid_utf8
+
+    # Hook Free Polygon streaming mempool WS handler before JSON-RPC reservation
+    call transport_pause
+    mov edi,10000
+    call io_begin
+    mov rax,[r12]
+    mov [rip+ws_current_token],rax
+    mov rdi,rax
+    mov rsi,[rsp+56]
+    mov rdx,[rsp+64]
+    call mempool_ws_handle_msg
+    mov qword ptr [rip+ws_current_token],0
+    mov [rsp+88],rax
+    call io_end
+    call transport_resume
+    mov rax,[rsp+88]
+    cmp rax,1
+    je .ws_message_done
+    cmp rax,-2
+    je .ws_busy
+    test rax,rax
+    js .ws_rpc_error
+
+.ws_alloc_rpc:
+    mov rdi,r12
+    mov esi,WS_OUTPUT
+    call .ws_node_new
+    test rax,rax
+    js .ws_busy
+    mov [rsp+80],rax
 .ws_rpc:
     call transport_pause
     mov edi,10000
@@ -727,9 +824,14 @@ ws_service:
     pop r12
     pop rbx
     ret
+.ws_oob_die:
+    mov rax,-1
+    ret
 
 # Release exact owned maps and notify after invalidating the generation token.
 ws_drop:
+    cmp rdi,WS_SLOTS
+    jae .wd_oob
     push r12
     push r13
     push r14
@@ -763,15 +865,18 @@ ws_drop:
     test r13,r13
     jz .wd_done
     mov rdi,r13
+    call mempool_ws_on_close
+    mov rdi,r13
     call ws_on_close
 .wd_done:
     pop r14
     pop r13
     pop r12
+.wd_oob:
     ret
 .section .bss
 .balign 16
-ws_contexts:.skip 64*256
+ws_contexts:.skip WS_SLOTS*256
 ws_generation:.quad 0
 ws_current_token:.quad 0
 .section .note.GNU-stack,"",@progbits

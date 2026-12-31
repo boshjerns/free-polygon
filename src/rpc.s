@@ -18,6 +18,9 @@ hash_output: .skip 32
 hash_json: .skip 16400
 chain_result: .quad 0
 chain_result_capacity: .quad 0
+.global rpc_in_batch, rpc_mempool_port_only
+rpc_in_batch: .quad 0
+rpc_mempool_port_only: .quad 0
 
 .section .text
 .global rpc_process
@@ -34,6 +37,7 @@ rpc_process:
     add rcx, rdx
     mov [rip+out_limit], rcx
     mov qword ptr [rip+out_failed], 0
+    mov qword ptr [rip+rpc_in_batch], 0
     call json_parse
     test eax, eax
     js .rp_parse_error
@@ -48,13 +52,19 @@ rpc_process:
     je .rp_invalid
     mov rax, r12
     xor ecx, ecx
+    mov edx, 100
+    cmp qword ptr [rip+fp_cfg_legacy], 1
+    jne .rp_count
+    mov edx, 32
 .rp_count:
     inc ecx
-    cmp ecx, 32
+    cmp ecx, edx
     ja .rp_invalid
     mov rax, [rax+24]
     cmp rax, r13
     jb .rp_count
+    mov qword ptr [rip+rpc_in_batch], 1
+    call pool_batch_begin
     lea rdi, [rip+open_array]
     mov esi, 1
     call .out
@@ -79,6 +89,8 @@ rpc_process:
     mov r12, [r12+24]
     cmp r12, r13
     jb .rp_batch
+    call pool_batch_end
+    mov qword ptr [rip+rpc_in_batch], 0
     test r14, r14
     jnz .rp_batch_close
     mov rax, [rip+out_begin]
@@ -125,6 +137,8 @@ rpc_process:
     push r12
     push r13
     push r14
+    sub rsp, 8
+    inc qword ptr [rip+status_rpc_requests]
     mov qword ptr [rip+rpc_id], 0
     mov qword ptr [rip+rpc_method], 0
     mov qword ptr [rip+rpc_params], 0
@@ -227,7 +241,20 @@ rpc_process:
     add r12, 24
     jmp .one_find
 .one_found:
-    mov eax, [r12+16]
+    # Mode gating: in --mode mempool (2) or on dedicated --mempool-listen port,
+    # only identity/metadata methods (flag bit 8 = 0x100) and WS subscriptions
+    # remain active; static chain/EVM RPC endpoints return clean -32601.
+    mov edx, [r12+16]
+    mov eax, edx
+    and eax, 0xff
+    cmp qword ptr [rip+fp_cfg_mode], 2
+    je .one_check_mempool_gate
+    cmp qword ptr [rip+rpc_mempool_port_only], 1
+    jne .one_mode_ok
+.one_check_mempool_gate:
+    test edx, 0x100
+    jz .one_mode_disabled
+.one_mode_ok:
     cmp eax, 1
     je .one_hash
     cmp eax, 2
@@ -272,7 +299,7 @@ rpc_process:
     mov rsi, [rip+rpc_params]
     mov rdx, rax
     mov rcx, [rip+chain_result_capacity]
-    call chain_rpc
+    call pool_chain_rpc
     cmp rax, -32602
     je .one_badparams
     cmp rax, -32005
@@ -372,6 +399,9 @@ rpc_process:
     mov qword ptr [rip+rpc_id], 0
     lea rax, [rip+err_invalid]
     jmp .one_error_string
+.one_mode_disabled:
+    lea rax, [rip+err_mode_disabled]
+    jmp .one_error_string
 .one_unknown:
     lea rax, [rip+err_method]
     jmp .one_error_string
@@ -417,6 +447,7 @@ rpc_process:
     syscall
     pop rax
 .one_unmapped:
+    add rsp, 8
     pop r14
     pop r13
     pop r12
@@ -530,11 +561,12 @@ val_zero: .asciz "\"0x0\""
 val_chain: .asciz "\"0x89\""
 val_network: .asciz "\"137\""
 val_accounts: .asciz "[]"
-val_client: .asciz "\"polygon-asm/0.1.0-experiment\""
+val_client: .asciz "\"free-polygon/1.0.0/x86_64-linux-asm\""
 val_capabilities: .asciz "{\"experiment\":true,\"runtime\":\"handwritten-x86_64-assembly\",\"liveChain\":false,\"peerTransport\":false,\"evm\":false}"
 err_parse: .asciz "{\"code\":-32700,\"message\":\"Parse error\"}"
 err_invalid: .asciz "{\"code\":-32600,\"message\":\"Invalid Request\"}"
 err_method: .asciz "{\"code\":-32601,\"message\":\"Method not found\"}"
+err_mode_disabled: .asciz "{\"code\":-32601,\"message\":\"Method disabled in mempool-only mode\"}"
 err_params: .asciz "{\"code\":-32602,\"message\":\"Invalid params\"}"
 err_unavailable: .asciz "{\"code\":-32000,\"message\":\"Chain data unavailable or operation unsupported\"}"
 err_limit: .asciz "{\"code\":-32005,\"message\":\"Request exceeds the configured resource limit\"}"
@@ -598,9 +630,12 @@ METHOD m_filter_delete, eth_uninstallFilter, 0
 METHOD m_subscribe, eth_subscribe, 0
 METHOD m_unsubscribe, eth_unsubscribe, 0
 .align 8
+# Flag 0x100 marks methods permitted in --mode mempool / --mempool-listen:
+# eth_chainId, net_version, web3_clientVersion, net_peerCount, net_listening,
+# eth_subscribe, eth_unsubscribe.
 method_table:
-    .quad m_chain,val_chain,0, m_net,val_network,0, m_client,val_client,0
-    .quad m_peers,val_zero,5, m_listening,val_false,5, m_accounts,val_accounts,0
+    .quad m_chain,val_chain,0x100, m_net,val_network,0x100, m_client,val_client,0x100
+    .quad m_peers,val_zero,0x105, m_listening,val_false,0x105, m_accounts,val_accounts,0
     .quad m_mining,val_false,0, m_hashrate,val_zero,0, m_caps,val_capabilities,5
     .quad m_hash,0,1, m_rlp,0,3, m_snappy,0,4
     .quad m_head,0,2, m_sync,0,2, m_block,0,2, m_blockhash,0,2
@@ -617,7 +652,7 @@ method_table:
     .quad m_priority,0,2
     .quad m_filter_new,0,2,m_filter_block,0,2,m_filter_pending,0,2
     .quad m_filter_changes,0,2,m_filter_logs,0,2,m_filter_delete,0,2
-    .quad m_subscribe,0,2,m_unsubscribe,0,2
+    .quad m_subscribe,0,0x102,m_unsubscribe,0,0x102
     .quad 0,0,0
 .section .bss
 snappy_output: .skip 8192

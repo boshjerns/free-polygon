@@ -3,6 +3,7 @@
 .global peer_main, peer_connect, rlpx_handshake, peer_stage, peer_detail, peer_fd, peer_snap
 .global peer_report_error, peer_identity_init
 .global peer_eth_version, peer_snap_base, peer_earliest, peer_latest
+.global local_static, local_public, local_identity_ready
 
 # peer_connect(ip_string,port_string,public_id_string) -> fd/-1.
 # Shared assembly transport entry for the HTTP server.

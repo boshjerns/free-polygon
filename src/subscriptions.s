@@ -3,6 +3,9 @@
 .global subscriptions_rpc, subscriptions_clear, subscriptions_count
 .global subscriptions_entries, subscriptions_filter_call, subscriptions_id_params
 .global ws_on_close
+.weak mempool_ws_on_close
+mempool_ws_on_close:
+    ret
 
 # Connection-owned subscriptions: max32 entries64. ID16@0, WS token@16,
 # hidden polling filterID@24, kind@32(1heads,2logs,3pending). Token0 is empty.
@@ -352,6 +355,8 @@ ws_on_close:
     mov r12, rdi
     test r12, r12
     jz .sc_done
+    mov rdi, r12
+    call mempool_ws_on_close
     lea r13, [rip+subscriptions_entries]
 .sc_next:
     cmp [r13+16], r12

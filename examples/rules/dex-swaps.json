@@ -1,0 +1,22 @@
+{
+  "rules": [
+    {
+      "name": "dex_swaps",
+      "addresses": [
+        "0xe592427a0aece92de3edee1f18e0157c05861564",
+        "0x68b3465833fb72a70ecdf485e0e4c7bd8665fc45",
+        "0x1095692a6237d83c6a72f3f5efedb9a670c49223",
+        "0xa5e0829caced8ffdd4de3c43696c57f7d7a678ff"
+      ],
+      "selectors": {
+        "0x38ed1739": "swapExactTokensForTokens",
+        "0x7ff36ab5": "swapExactETHForTokens",
+        "0x18cbafe5": "swapExactTokensForETH",
+        "0x414bf389": "exactInputSingle",
+        "0xc04b8d59": "exactInput",
+        "0x04e45aaf": "exactInputSingle02",
+        "0x3593564c": "execute"
+      }
+    }
+  ]
+}
